@@ -1,0 +1,20 @@
+{
+  "name": "ft-gift-card-system",
+  "version": "1.0.0",
+  "description": "NFT-based gift card system on Cardano blockchain",
+  "main": "index.js",
+  "scripts": {
+    "dev": "cd frontend && npm run dev",
+    "build": "cd frontend && npm run build",
+    "install-all": "npm install && cd frontend && npm install && cd ../smart-contracts && npm install",
+    "deploy-contracts": "cd smart-contracts && npm run deploy",
+    "test": "cd smart-contracts && npm test"
+  },
+  "keywords": ["cardano", "nft", "gift-card", "blockchain", "aiken"],
+  "author": "FT Gift Card Team",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.0.0"
+  }
+}

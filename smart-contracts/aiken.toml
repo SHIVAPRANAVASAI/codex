@@ -1,0 +1,14 @@
+name = "ft-team/gift-card-system"
+version = "1.0.0"
+license = "Apache-2.0"
+description = "Smart contracts for NFT-based gift card system"
+
+[repository]
+user = "ft-team"
+project = "gift-card-system"
+platform = "github"
+
+[[dependencies]]
+name = "aiken-lang/stdlib"
+version = "1.9.0"
+source = "github"

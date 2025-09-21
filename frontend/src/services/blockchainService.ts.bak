@@ -1,0 +1,555 @@
+import { 
+  Lucid, 
+  Blockfrost, 
+  toHex, 
+  Data,
+  TxHash,
+  PolicyId,
+  Unit,
+  SpendingValidator,
+  MintingPolicy,
+  Constr,
+  fromHex,
+  WalletApi
+} from 'lucid-cardano'
+
+// Types for configuration
+type Network = 'Preprod' | 'Preview' | 'Mainnet'
+
+// Handle Cardano wallet APIs in window
+interface CardanoWindow {
+  cardano: {
+    nami?: WalletApi;
+  }
+}
+
+declare global {
+  // This merges with existing Window interface
+  interface Window extends Partial<CardanoWindow> {}
+
+// Import the compiled smart contracts
+import plutusBlueprint from '../../../smart-contracts/plutus.json'
+
+export interface GiftCardDatum {
+  value: bigint
+  issuer: string
+  recipient: string
+  expiry: bigint
+  redeemed: boolean
+}
+
+export interface GiftCardMetadata {
+  name: string
+  description: string
+  image: string
+  value: number
+  issuer_name: string
+}
+
+export class BlockchainService {
+  private lucid: Lucid | null = null
+  private giftCardSpendValidator: SpendingValidator | null = null
+  private giftCardMintingPolicy: MintingPolicy | null = null
+
+  private initialized = false
+  private initializationPromise: Promise<void>
+
+  constructor() {
+    // Start initialization immediately
+    this.initializationPromise = this.initialize()
+  }
+
+  private async initialize(): Promise<void> {
+    try {
+      console.log('🔄 Initializing blockchain service...');
+      
+      // Initialize Lucid with WASM
+      await this.initializeLucid();
+      
+      // Short delay to ensure everything is ready
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      
+      // Load smart contracts
+      if (this.lucid) {
+        await this.loadSmartContracts();
+      } else {
+        throw new Error('Lucid not initialized properly');
+      }
+      
+      this.initialized = true;
+      console.log('✅ Blockchain service fully initialized');
+    } catch (error) {
+      console.error('❌ Failed to initialize blockchain service:', error);
+      this.initialized = false;
+      throw error;
+    }
+  }
+
+  private async loadSmartContracts(): Promise<void> {
+    try {
+      if (!this.lucid) {
+        throw new Error('Lucid must be initialized before loading smart contracts');
+      }
+
+      console.log('📜 Loading smart contracts...');
+      
+      // Load the gift card validator
+      const giftCardValidator = plutusBlueprint.validators.find(
+        v => v.title === 'gift_card.gift_card_spend.spend'
+      );
+
+      if (!giftCardValidator) {
+        throw new Error('Gift card validator not found in plutus.json');
+      }
+
+      // Load the gift card minting policy
+      const giftCardMintingPolicy = plutusBlueprint.validators.find(
+        v => v.title === 'gift_card.gift_card_mint.mint'
+      );
+
+      if (!giftCardMintingPolicy) {
+        throw new Error('Gift card minting policy not found in plutus.json');
+      }
+
+      this.giftCardSpendValidator = {
+        type: 'PlutusV2',
+        script: giftCardValidator.compiledCode
+      };
+
+      this.giftCardMintingPolicy = {
+        type: 'PlutusV2',
+        script: giftCardMintingPolicy.compiledCode
+      };
+
+      console.log('✅ Smart contracts loaded successfully');
+    } catch (error) {
+      console.error('❌ Failed to load smart contracts:', error);
+      throw error;
+    }
+  }
+
+  async waitForInitialization() {
+    await this.initializationPromise
+    return this.initialized
+  }
+
+  isReady(): boolean {
+    return this.initialized && 
+           this.lucid !== null && 
+           this.giftCardSpendValidator !== null && 
+           this.giftCardMintingPolicy !== null
+  }
+
+  getLucid(): Lucid | null {
+    if (!this.initialized) {
+      console.warn('Attempting to get Lucid before initialization')
+    }
+    return this.lucid
+  }
+
+  private async loadCardanoWasm() {
+    try {
+      console.log('🔄 Loading Cardano WASM...');
+      
+      if (typeof window === 'undefined') {
+        throw new Error('Window is not defined - must run in browser environment');
+      }
+
+      // Check if already loaded
+      // @ts-ignore
+      if (window.CardanoWasm) {
+        console.log('✅ Cardano WASM already loaded');
+        return true;
+      }
+
+      // Wait for window to be fully initialized
+      await new Promise(resolve => setTimeout(resolve, 800));
+
+      try {
+        // Load the WASM library
+        console.log('📦 Importing Cardano WASM...');
+        const CardanoWasm = await import('@emurgo/cardano-serialization-lib-browser');
+        
+        // Store it globally for reuse
+        // @ts-ignore
+        window.CardanoWasm = CardanoWasm;
+
+        // Give time for WASM to be fully loaded
+        await new Promise(resolve => setTimeout(resolve, 1000));
+
+        // Verify the library works
+        try {
+          // @ts-ignore
+          const address = CardanoWasm.Address.from_bech32('addr1q87klhz8m8vedqsz26rex8kmy7p70f23nnanmz08zgxfhftpvz9ndwc9dhpr7fhly3chvxwdc6qyl7mdu8eqs2cyxxjqx5pvrz');
+          if (address) {
+            console.log('✅ Cardano WASM loaded and verified');
+            return true;
+          }
+        } catch (verifyError) {
+          console.error('Failed to verify WASM initialization:', verifyError);
+          throw new Error('WASM loaded but verification failed');
+        }
+      } catch (importError) {
+        console.error('Failed to import Cardano WASM:', importError);
+        throw new Error('Could not load Cardano WASM library');
+      }
+
+      return false;
+    } catch (error) {
+      console.error('❌ Failed to load Cardano WASM:', error);
+      throw error;
+    }
+  }
+
+  private async initializeLucid() {
+    try {
+      console.log('🔄 Initializing Lucid...');
+
+      // Load WASM first
+      await this.loadCardanoWasm();
+
+      // Get and validate configuration
+      const network = (import.meta.env as any).VITE_CARDANO_NETWORK as Network;
+      const projectId = (import.meta.env as any).VITE_BLOCKFROST_PROJECT_ID;
+      
+      if (!network || !['Preprod', 'Preview', 'Mainnet'].includes(network)) {
+        throw new Error('Invalid or missing VITE_CARDANO_NETWORK in .env');
+      }
+      
+      if (!projectId?.startsWith(network.toLowerCase())) {
+        throw new Error(`Blockfrost Project ID must start with "${network.toLowerCase()}"`);
+      }
+
+      // Initialize Blockfrost provider
+      const provider = new Blockfrost(
+        `https://cardano-${network.toLowerCase()}.blockfrost.io/api/v0`,
+        projectId
+      );
+
+      console.log(`📡 Connecting to ${network} network via Blockfrost...`);
+
+      try {
+        // Initialize Lucid instance
+        this.lucid = await Lucid.new(provider, network);
+        
+        // Test basic functionality
+        // Successfully connected
+        console.log(`✅ Connected to ${network}`);
+        
+        return true;
+      } catch (err) {
+        console.error('Failed to initialize Lucid:', err);
+        throw new Error(`Lucid initialization failed on ${network}`);
+      }
+    } catch (error) {
+      console.error('❌ Failed to initialize Lucid:', error);
+      throw error;
+    }
+  }
+
+  async connectWallet(): Promise<string> {
+    try {
+      if (!this.lucid) {
+        throw new Error('Lucid not initialized');
+      }
+
+      if (!window.cardano?.nami) {
+        throw new Error('Nami wallet not found. Please install Nami and refresh.');
+      }
+
+      // Enable Nami wallet
+      const nami = await window.cardano.nami.enable();
+      this.lucid.selectWallet(nami);
+
+      // Get wallet address
+      const address = await this.lucid.wallet.address();
+      console.log('✅ Connected to wallet:', address);
+
+      return address;
+    } catch (error) {
+      console.error('❌ Failed to connect wallet:', error);
+      throw error;
+    }
+  }
+
+
+
+  async sendAda(recipientAddress: string, amountAda: number): Promise<TxHash> {
+    if (!this.lucid) {
+      throw new Error('Blockchain service not initialized');
+    }
+
+    try {
+      const tx = await this.lucid
+        .newTx()
+        .payToAddress(recipientAddress, { lovelace: BigInt(amountAda * 1_000_000) })
+        .complete();
+
+      const signedTx = await tx.sign().complete();
+      const txHash = await signedTx.submit();
+
+      console.log('✅ ADA sent successfully:', txHash);
+      return txHash;
+    } catch (error) {
+      console.error('❌ Failed to send ADA:', error);
+      throw error;
+    }
+  }
+
+  async mintGiftCard(params: {
+    valueAda: number;
+    recipientAddress: string;
+    message?: string;
+    expiryDays?: number;
+  }): Promise<{ txHash: TxHash; tokenName: string; policyId: PolicyId }> {
+    if (!this.lucid || !this.giftCardMintingPolicy) {
+      throw new Error('Blockchain service not ready - initialize first');
+    }
+
+    try {
+      // Validate parameters
+      if (!params.valueAda || params.valueAda <= 0) {
+        throw new Error('Gift card value must be greater than 0 ADA');
+      }
+
+      if (!params.recipientAddress) {
+        throw new Error('Recipient address is required');
+      }
+
+      // Check wallet connection
+      if (!window.cardano?.nami) {
+        throw new Error('Please install and enable Nami wallet first');
+      }
+
+      // Generate unique token name with timestamp
+      const timestamp = Date.now();
+      const tokenName = `GIFT_${timestamp}`;
+      const tokenNameHex = toHex(new TextEncoder().encode(tokenName));
+
+      // Calculate expiry timestamp
+      const expiryTimestamp = params.expiryDays 
+        ? BigInt(Date.now() + (params.expiryDays * 24 * 60 * 60 * 1000))
+        : 0n;
+
+      // Get current wallet address and credential
+      const walletAddress = await this.lucid.wallet.address();
+      const walletDetails = this.lucid.utils.getAddressDetails(walletAddress);
+      const walletKeyHash = walletDetails.paymentCredential?.hash;
+
+      if (!walletKeyHash) {
+        throw new Error('Could not extract wallet credential');
+      }
+
+      // Get recipient's payment credential
+      const recipientDetails = this.lucid.utils.getAddressDetails(params.recipientAddress);
+      const recipientKeyHash = recipientDetails.paymentCredential?.hash;
+
+      if (!recipientKeyHash) {
+        throw new Error('Invalid recipient address format');
+      }
+
+      // Create gift card datum
+      const giftCardDatum: GiftCardDatum = {
+        value: BigInt(params.valueAda * 1_000_000), // Convert ADA to lovelaces
+        issuer: walletKeyHash,
+        recipient: recipientKeyHash,
+        expiry: expiryTimestamp,
+        redeemed: false
+      };
+
+      // Create Plutus data for the UTxO
+      const plutusData = Data.to<GiftCardDatum>(giftCardDatum);
+
+      // Get policy ID from minting policy
+      const policyId = this.lucid.utils.mintingPolicyToId(this.giftCardMintingPolicy);
+
+      // Create NFT metadata
+      const metadata = {
+        [policyId]: {
+          [tokenName]: {
+            name: `Gift Card ${tokenName}`,
+            description: params.message || 'A secure NFT gift card on Cardano',
+            image: 'ipfs://QmYourGiftCardImageHash', // Replace with actual IPFS hash
+            value: params.valueAda,
+            issuer: walletAddress,
+            recipient: params.recipientAddress,
+            expiry: params.expiryDays ? new Date(Number(expiryTimestamp)).toISOString() : 'Never'
+          }
+        }
+      };
+
+      // Build, sign and submit the transaction
+      const tx = await this.lucid
+        .newTx()
+        .mintAssets({
+          [policyId + tokenNameHex]: 1n
+        })
+        .attachMintingPolicy(this.giftCardMintingPolicy)
+        .attachMetadata(721, metadata)
+        .payToContract(
+          params.recipientAddress, 
+          { inline: plutusData }, 
+          {
+            [policyId + tokenNameHex]: 1n,
+            lovelace: BigInt(params.valueAda * 1_000_000)
+          }
+        )
+        .complete();
+
+      const signedTx = await tx.sign().complete();
+      const txHash = await signedTx.submit();
+
+      console.log('✅ Gift card minted successfully:', {
+        txHash,
+        tokenName,
+        policyId,
+        recipient: params.recipientAddress,
+        value: params.valueAda
+      });
+
+      return { txHash, tokenName, policyId };
+
+    } catch (error) {
+      console.error('❌ Failed to mint gift card:', error)
+      throw error
+    }
+  }
+
+  async redeemGiftCard(params: {
+    policyId: PolicyId
+    tokenName: string
+  }): Promise<{ txHash: TxHash }> {
+    if (!this.lucid || !this.giftCardSpendValidator || !this.giftCardMintingPolicy) {
+      throw new Error('Blockchain service not ready')
+    }
+
+    try {
+      const tokenNameHex = toHex(new TextEncoder().encode(params.tokenName))
+      const unit: Unit = params.policyId + tokenNameHex
+
+      // Find the UTxO containing the gift card NFT
+      const utxos = await this.lucid.wallet.getUtxos()
+      const giftCardUtxo = utxos.find(utxo => 
+        utxo.assets[unit] && utxo.assets[unit] === 1n
+      )
+
+      if (!giftCardUtxo) {
+        throw new Error('Gift card NFT not found in wallet')
+      }
+
+      // Extract datum from UTxO
+      if (!giftCardUtxo.datum) {
+        throw new Error('Gift card UTxO missing datum')
+      }
+
+      // Create redeemer for redemption
+      const redeemer = Data.to(new Constr(2, [])) // Redeem variant
+
+      // Build redemption transaction
+      const tx = await this.lucid
+        .newTx()
+        .collectFrom([giftCardUtxo], redeemer)
+        .attachSpendingValidator(this.giftCardSpendValidator)
+        .mintAssets({
+          [unit]: -1n // Burn the NFT
+        })
+        .attachMintingPolicy(this.giftCardMintingPolicy)
+        .complete()
+
+      // Sign and submit transaction
+      const signedTx = await tx.sign().complete()
+      const txHash = await signedTx.submit()
+
+      console.log('✅ Gift card redeemed successfully:', {
+        txHash,
+        tokenName: params.tokenName
+      })
+
+      return { txHash }
+
+    } catch (error) {
+      console.error('❌ Failed to redeem gift card:', error)
+      throw error
+    }
+  }
+
+  async getWalletGiftCards(): Promise<any[]> {
+    if (!this.lucid) {
+      throw new Error('Blockchain service not initialized')
+    }
+
+    try {
+      const utxos = await this.lucid.wallet.getUtxos()
+      const giftCards: any[] = []
+
+      for (const utxo of utxos) {
+        // Check if UTxO contains any NFTs that might be gift cards
+        for (const [unit, amount] of Object.entries(utxo.assets)) {
+          if (unit !== 'lovelace' && amount === 1n) {
+            // This might be a gift card NFT
+            const policyId = unit.slice(0, 56)
+            const tokenNameHex = unit.slice(56)
+            
+            try {
+              const tokenName = fromHex(tokenNameHex)
+              const tokenNameText = new TextDecoder().decode(tokenName)
+              if (tokenNameText.startsWith('GIFT')) {
+                giftCards.push({
+                  policyId,
+                  tokenName,
+                  unit,
+                  utxo,
+                  datum: utxo.datum
+                })
+              }
+            } catch {
+              // Skip if token name is not valid hex
+            }
+          }
+        }
+      }
+
+      return giftCards
+    } catch (error) {
+      console.error('❌ Failed to get wallet gift cards:', error)
+      return []
+    }
+  }
+
+  async getTransactionDetails(txHash: TxHash): Promise<any> {
+    if (!this.lucid) {
+      throw new Error('Blockchain service not initialized')
+    }
+
+    try {
+      // In a real implementation, you would query the transaction details
+      // For now, return mock data
+      return {
+        hash: txHash,
+        block: 'mock_block_hash',
+        slot: Date.now(),
+        confirmations: 1
+      }
+    } catch (error) {
+      console.error('❌ Failed to get transaction details:', error)
+      throw error
+    }
+  }
+
+  async waitForConfirmation(txHash: TxHash): Promise<boolean> {
+    if (!this.lucid) {
+      throw new Error('Blockchain service not initialized')
+    }
+
+    try {
+      // Wait for transaction confirmation
+      return await this.lucid.awaitTx(txHash)
+    } catch (error) {
+      console.error('❌ Transaction confirmation failed:', error)
+      return false
+    }
+  }
+} // End of BlockchainService class
+
+// Export singleton instance
+export const blockchainService = new BlockchainService();
